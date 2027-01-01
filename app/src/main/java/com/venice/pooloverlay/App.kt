@@ -6,6 +6,7 @@ import android.app.NotificationManager
 import android.app.Service
 import android.content.Context
 import android.content.Intent
+import android.content.pm.ServiceInfo
 import android.graphics.Canvas
 import android.graphics.Paint
 import android.graphics.PixelFormat
@@ -101,7 +102,7 @@ class OverlayService : Service() {
 
     override fun onCreate() {
         super.onCreate()
-        startForeground(1, notif())
+        startForegroundSafe()
         wm = getSystemService(WINDOW_SERVICE) as WindowManager
         overlay = AimView(this)
         val lp = WindowManager.LayoutParams(
@@ -114,7 +115,26 @@ class OverlayService : Service() {
                 WindowManager.LayoutParams.FLAG_LAYOUT_IN_SCREEN,
             PixelFormat.TRANSLUCENT
         ).apply { gravity = Gravity.TOP or Gravity.START }
-        wm.addView(overlay, lp)
+        try {
+            wm.addView(overlay, lp)
+        } catch (e: Throwable) {
+            toast("فشل الرسم فوق التطبيقات: ${e.message}")
+        }
+    }
+
+    private fun startForegroundSafe() {
+        val ch = NotificationChannel("cap", "Capture", NotificationManager.IMPORTANCE_LOW)
+        (getSystemService(NOTIFICATION_SERVICE) as NotificationManager).createNotificationChannel(ch)
+        val n: Notification = NotificationCompat.Builder(this, "cap")
+            .setContentTitle("PoolOverlay")
+            .setContentText("شغال")
+            .setSmallIcon(android.R.drawable.ic_menu_camera)
+            .build()
+        if (Build.VERSION.SDK_INT >= 29) {
+            startForeground(1, n, ServiceInfo.FOREGROUND_SERVICE_TYPE_MEDIA_PROJECTION)
+        } else {
+            startForeground(1, n)
+        }
     }
 
     override fun onStartCommand(intent: Intent?, flags: Int, startId: Int): Int {
@@ -122,55 +142,68 @@ class OverlayService : Service() {
         @Suppress("DEPRECATION")
         val data = intent?.getParcelableExtra<Intent>("data") ?: return START_STICKY
 
-        val mpm = getSystemService(MEDIA_PROJECTION_SERVICE) as MediaProjectionManager
-        projection = mpm.getMediaProjection(code, data)
-
-        val dm = resources.displayMetrics
-        val w = dm.widthPixels / 3
-        val h = dm.heightPixels / 3
-
-        reader = ImageReader.newInstance(w, h, PixelFormat.RGBA_8888, 2)
-        reader!!.setOnImageAvailableListener({ r ->
-            val img = r.acquireLatestImage() ?: return@setOnImageAvailableListener
-            try {
-                frame++
-                if (frame % 3 != 0) return@setOnImageAvailableListener
-                val plane = img.planes[0]
-                val buf = plane.buffer
-                val px = IntArray(w * h)
-                val rowPx = plane.rowStride / plane.pixelStride
-                for (y in 0 until h) {
-                    val base = y * rowPx
-                    for (x in 0 until w) px[y * w + x] = buf.getInt((base + x) * 4)
-                }
-                val res = engine.solve(px, w, h)
-                overlay.post { overlay.setResult(res, w, dm.widthPixels) }
-            } catch (_: Throwable) {
-            } finally {
-                img.close()
+        try {
+            val mpm = getSystemService(MEDIA_PROJECTION_SERVICE) as MediaProjectionManager
+            val proj = mpm.getMediaProjection(code, data)
+            if (proj == null) {
+                toast("صلاحية الشاشة مرفوضة")
+                return START_STICKY
             }
-        }, handler)
+            projection = proj
 
-        vd = projection!!.createVirtualDisplay(
-            "cap", w, h, dm.densityDpi,
-            DisplayManager.VIRTUAL_DISPLAY_FLAG_AUTO_MIRROR,
-            reader!!.surface, null, handler
-        )
+            proj.registerCallback(object : MediaProjection.Callback() {
+                override fun onStop() {
+                    runCatching { stopSelf() }
+                }
+            }, handler)
+
+            val dm = resources.displayMetrics
+            val w = dm.widthPixels / 3
+            val h = dm.heightPixels / 3
+
+            val ir = ImageReader.newInstance(w, h, PixelFormat.RGBA_8888, 2)
+            reader = ir
+            ir.setOnImageAvailableListener({ r ->
+                val img = r.acquireLatestImage() ?: return@setOnImageAvailableListener
+                try {
+                    frame++
+                    if (frame % 3 != 0) return@setOnImageAvailableListener
+                    val plane = img.planes[0]
+                    val buf = plane.buffer
+                    val px = IntArray(w * h)
+                    val rowPx = plane.rowStride / plane.pixelStride
+                    for (y in 0 until h) {
+                        val base = y * rowPx
+                        for (x in 0 until w) px[y * w + x] = buf.getInt((base + x) * 4)
+                    }
+                    val res = engine.solve(px, w, h)
+                    overlay.post { overlay.setResult(res, w, dm.widthPixels) }
+                } catch (_: Throwable) {
+                } finally {
+                    img.close()
+                }
+            }, handler)
+
+            vd = proj.createVirtualDisplay(
+                "cap", w, h, dm.densityDpi,
+                DisplayManager.VIRTUAL_DISPLAY_FLAG_AUTO_MIRROR,
+                ir.surface, null, handler
+            )
+        } catch (e: Throwable) {
+            toast("خطأ في بدء التصوير: ${e.message}")
+        }
         return START_STICKY
     }
 
-    private fun notif(): Notification {
-        val ch = NotificationChannel("cap", "Capture", NotificationManager.IMPORTANCE_LOW)
-        (getSystemService(NOTIFICATION_SERVICE) as NotificationManager).createNotificationChannel(ch)
-        return NotificationCompat.Builder(this, "cap")
-            .setContentTitle("PoolOverlay")
-            .setContentText("شغال")
-            .setSmallIcon(android.R.drawable.ic_menu_camera)
-            .build()
+    private fun toast(m: String) {
+        Handler(mainLooper).post { Toast.makeText(applicationContext, m, Toast.LENGTH_LONG).show() }
     }
 
     override fun onDestroy() {
-        reader?.close(); vd?.release(); projection?.stop(); thread.quitSafely()
+        runCatching { reader?.close() }
+        runCatching { vd?.release() }
+        runCatching { projection?.stop() }
+        thread.quitSafely()
         runCatching { wm.removeView(overlay) }
         super.onDestroy()
     }
