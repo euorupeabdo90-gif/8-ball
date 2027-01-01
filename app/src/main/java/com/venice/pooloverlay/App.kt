@@ -33,6 +33,7 @@ import androidx.appcompat.app.AppCompatActivity
 import androidx.core.app.NotificationCompat
 import androidx.core.content.ContextCompat
 import kotlin.math.PI
+import kotlin.math.abs
 import kotlin.math.hypot
 import kotlin.math.sqrt
 
@@ -47,7 +48,7 @@ class MainActivity : AppCompatActivity() {
                 putExtra("data", res.data)
             }
             ContextCompat.startForegroundService(this, i)
-            Toast.makeText(this, "اشتغل. ارجع للعبة.", Toast.LENGTH_SHORT).show()
+            Toast.makeText(this, "اشتغل. افتح اللعبة بالعرض.", Toast.LENGTH_SHORT).show()
             moveTaskToBack(true)
         }
     }
@@ -97,6 +98,19 @@ class OverlayService : Service() {
     private val handler = Handler(thread.looper)
     private val engine = AimEngine()
     private var frame = 0
+    private var capW = 0
+    private var capH = 0
+
+    private val rebuild = Runnable { runCatching { startCapture() } }
+
+    private val displayListener = object : DisplayManager.DisplayListener {
+        override fun onDisplayAdded(displayId: Int) {}
+        override fun onDisplayRemoved(displayId: Int) {}
+        override fun onDisplayChanged(displayId: Int) {
+            handler.removeCallbacks(rebuild)
+            handler.postDelayed(rebuild, 600)
+        }
+    }
 
     override fun onBind(i: Intent?): IBinder? = null
 
@@ -137,6 +151,62 @@ class OverlayService : Service() {
         }
     }
 
+    private fun currentSize(): IntArray {
+        return if (Build.VERSION.SDK_INT >= 30) {
+            val b = wm.currentWindowMetrics.bounds
+            intArrayOf(b.width(), b.height())
+        } else {
+            val dm = resources.displayMetrics
+            intArrayOf(dm.widthPixels, dm.heightPixels)
+        }
+    }
+
+    private fun startCapture() {
+        val proj = projection ?: return
+        val size = currentSize()
+        val w = size[0] / 3
+        val h = size[1] / 3
+        if (w < 40 || h < 40) return
+        if (w == capW && h == capH && vd != null) return
+
+        runCatching { reader?.close() }
+        runCatching { vd?.release() }
+        reader = null
+        vd = null
+        capW = w
+        capH = h
+        engine.reset()
+
+        val ir = ImageReader.newInstance(w, h, PixelFormat.RGBA_8888, 2)
+        reader = ir
+        ir.setOnImageAvailableListener({ r ->
+            val img = r.acquireLatestImage() ?: return@setOnImageAvailableListener
+            try {
+                frame++
+                if (frame % 3 != 0) return@setOnImageAvailableListener
+                val plane = img.planes[0]
+                val buf = plane.buffer
+                val px = IntArray(w * h)
+                val rowPx = plane.rowStride / plane.pixelStride
+                for (y in 0 until h) {
+                    val base = y * rowPx
+                    for (x in 0 until w) px[y * w + x] = buf.getInt((base + x) * 4)
+                }
+                val res = engine.solve(px, w, h)
+                overlay.post { overlay.setResult(res, w, h) }
+            } catch (_: Throwable) {
+            } finally {
+                img.close()
+            }
+        }, handler)
+
+        vd = proj.createVirtualDisplay(
+            "cap", w, h, resources.displayMetrics.densityDpi,
+            DisplayManager.VIRTUAL_DISPLAY_FLAG_AUTO_MIRROR,
+            ir.surface, null, handler
+        )
+    }
+
     override fun onStartCommand(intent: Intent?, flags: Int, startId: Int): Int {
         val code = intent?.getIntExtra("code", 0) ?: 0
         @Suppress("DEPRECATION")
@@ -152,43 +222,13 @@ class OverlayService : Service() {
             projection = proj
 
             proj.registerCallback(object : MediaProjection.Callback() {
-                override fun onStop() {
-                    runCatching { stopSelf() }
-                }
+                override fun onStop() { runCatching { stopSelf() } }
             }, handler)
 
-            val dm = resources.displayMetrics
-            val w = dm.widthPixels / 3
-            val h = dm.heightPixels / 3
+            val dm = getSystemService(DISPLAY_SERVICE) as DisplayManager
+            dm.registerDisplayListener(displayListener, handler)
 
-            val ir = ImageReader.newInstance(w, h, PixelFormat.RGBA_8888, 2)
-            reader = ir
-            ir.setOnImageAvailableListener({ r ->
-                val img = r.acquireLatestImage() ?: return@setOnImageAvailableListener
-                try {
-                    frame++
-                    if (frame % 3 != 0) return@setOnImageAvailableListener
-                    val plane = img.planes[0]
-                    val buf = plane.buffer
-                    val px = IntArray(w * h)
-                    val rowPx = plane.rowStride / plane.pixelStride
-                    for (y in 0 until h) {
-                        val base = y * rowPx
-                        for (x in 0 until w) px[y * w + x] = buf.getInt((base + x) * 4)
-                    }
-                    val res = engine.solve(px, w, h)
-                    overlay.post { overlay.setResult(res, w, dm.widthPixels) }
-                } catch (_: Throwable) {
-                } finally {
-                    img.close()
-                }
-            }, handler)
-
-            vd = proj.createVirtualDisplay(
-                "cap", w, h, dm.densityDpi,
-                DisplayManager.VIRTUAL_DISPLAY_FLAG_AUTO_MIRROR,
-                ir.surface, null, handler
-            )
+            handler.postDelayed(rebuild, 300)
         } catch (e: Throwable) {
             toast("خطأ في بدء التصوير: ${e.message}")
         }
@@ -200,6 +240,9 @@ class OverlayService : Service() {
     }
 
     override fun onDestroy() {
+        runCatching {
+            (getSystemService(DISPLAY_SERVICE) as DisplayManager).unregisterDisplayListener(displayListener)
+        }
         runCatching { reader?.close() }
         runCatching { vd?.release() }
         runCatching { projection?.stop() }
@@ -212,25 +255,34 @@ class OverlayService : Service() {
 class AimView(c: Context) : View(c) {
     private var segs: List<AimEngine.Seg> = emptyList()
     private var balls: List<AimEngine.Ball> = emptyList()
-    private var k = 1f
+    private var cw = 0
+    private var chh = 0
     private val p = Paint(Paint.ANTI_ALIAS_FLAG).apply { style = Paint.Style.STROKE }
 
-    fun setResult(r: AimEngine.Result, capW: Int, fullW: Int) {
-        segs = r.segs; balls = r.balls
-        k = fullW.toFloat() / capW.toFloat()
+    fun setResult(r: AimEngine.Result, capW: Int, capH: Int) {
+        segs = r.segs
+        balls = r.balls
+        cw = capW
+        chh = capH
         invalidate()
     }
 
     override fun onDraw(canvas: Canvas) {
+        if (cw <= 0 || chh <= 0) return
+        val kx = width.toFloat() / cw
+        val ky = height.toFloat() / chh
         for (s in segs) {
             p.color = s.color
             p.strokeWidth = if (s.thick) 9f else 5f
-            canvas.drawLine(s.x1 * k, s.y1 * k, s.x2 * k, s.y2 * k, p)
+            canvas.drawLine(s.x1 * kx, s.y1 * ky, s.x2 * kx, s.y2 * ky, p)
         }
         for (b in balls) {
             p.color = b.color
             p.strokeWidth = 3f
-            canvas.drawCircle(b.x * k, b.y * k, b.r * k, p)
+            canvas.drawOval(
+                b.x * kx - b.r * kx, b.y * ky - b.r * ky,
+                b.x * kx + b.r * kx, b.y * ky + b.r * ky, p
+            )
         }
     }
 }
@@ -242,23 +294,59 @@ class AimEngine {
     data class Result(val segs: List<Seg>, val balls: List<Ball>)
 
     private val cell = 2
+    private var tick = 0
+    private var cached: IntArray? = null
+
+    fun reset() {
+        cached = null
+        tick = 0
+    }
 
     fun solve(px: IntArray, w: Int, h: Int): Result {
+        if (w < 40 || h < 40) return Result(emptyList(), emptyList())
+
+        if (cached == null || tick++ % 10 == 0) {
+            cached = findTable(px, w, h) ?: cached
+        }
+        val box = cached ?: intArrayOf(
+            (w * 0.157f).toInt(), (h * 0.250f).toInt(),
+            (w * 0.838f).toInt(), (h * 0.875f).toInt(),
+            -1, -1, -1
+        )
+
+        val left = box[0].toFloat()
+        val top = box[1].toFloat()
+        val right = box[2].toFloat()
+        val bottom = box[3].toFloat()
+        val fr = box[4]
+        val fg = box[5]
+        val fb = box[6]
+        if (right - left < 30f || bottom - top < 20f) return Result(emptyList(), emptyList())
+
+        val x0 = left.toInt().coerceIn(0, w - 1)
+        val x1 = right.toInt().coerceIn(0, w - 1)
+        val y0 = top.toInt().coerceIn(0, h - 1)
+        val y1 = bottom.toInt().coerceIn(0, h - 1)
+        val rad = (right - left) * 0.0187f
+
         val gw = maxOf(1, w / cell)
         val gh = maxOf(1, h / cell)
         val cls = IntArray(gw * gh)
 
-        for (y in 0 until h) {
+        for (y in y0..y1) {
             val row = y * w
             val gy = (y / cell) * gw
-            for (x in 0 until w) {
-                val c = classify(px[row + x]) ?: continue
-                if (c != 9) cls[gy + x / cell] = c
+            for (x in x0..x1) {
+                val c = classify(px[row + x], fr, fg, fb) ?: continue
+                cls[gy + x / cell] = c
             }
         }
 
         val seen = BooleanArray(gw * gh)
         val balls = ArrayList<Ball>()
+        val expect = (PI * rad * rad / (cell * cell)).toFloat()
+        val minN = maxOf(3, (expect * 0.30f).toInt())
+        val maxN = maxOf(minN + 2, (expect * 3.0f).toInt())
 
         for (start in 0 until gw * gh) {
             if (seen[start] || cls[start] == 0) continue
@@ -266,17 +354,17 @@ class AimEngine {
             val q = ArrayDeque<Int>()
             q.addLast(start); seen[start] = true
             var n = 0; var sx = 0L; var sy = 0L
-            var minX = Int.MAX_VALUE; var maxX = -1
-            var minY = Int.MAX_VALUE; var maxY = -1
+            var bMinX = Int.MAX_VALUE; var bMaxX = -1
+            var bMinY = Int.MAX_VALUE; var bMaxY = -1
             while (q.isNotEmpty()) {
                 val j = q.removeFirst()
                 n++
                 val jx = j % gw; val jy = j / gw
                 sx += jx; sy += jy
-                if (jx < minX) minX = jx
-                if (jx > maxX) maxX = jx
-                if (jy < minY) minY = jy
-                if (jy > maxY) maxY = jy
+                if (jx < bMinX) bMinX = jx
+                if (jx > bMaxX) bMaxX = jx
+                if (jy < bMinY) bMinY = jy
+                if (jy > bMaxY) bMaxY = jy
                 for (oy in -1..1) for (ox in -1..1) {
                     val nx = jx + ox; val ny = jy + oy
                     if (nx < 0 || ny < 0 || nx >= gw || ny >= gh) continue
@@ -284,16 +372,15 @@ class AimEngine {
                     if (!seen[kk] && cls[kk] == c) { seen[kk] = true; q.addLast(kk) }
                 }
             }
-            if (n < 6 || n > 90) continue
-            val bw = maxX - minX + 1; val bh = maxY - minY + 1
+            if (n < minN || n > maxN) continue
+            val bw = bMaxX - bMinX + 1
+            val bh = bMaxY - bMinY + 1
             if (bw < 2 || bh < 2) continue
             val ratio = bw.toFloat() / bh.toFloat()
-            if (ratio < 0.45f || ratio > 2.2f) continue
+            if (ratio < 0.5f || ratio > 2.0f) continue
             val cx = (sx.toFloat() / n + 0.5f) * cell
             val cy = (sy.toFloat() / n + 0.5f) * cell
-            val area = n * cell * cell
-            val r = sqrt(area / PI).toFloat().coerceIn(w * 0.006f, w * 0.03f)
-            balls.add(Ball(cx, cy, r, colorOf(c), c))
+            balls.add(Ball(cx, cy, rad, colorOf(c), c))
         }
 
         val cue = balls.filter { it.kind == 1 }.maxByOrNull { it.r } ?: return Result(emptyList(), balls)
@@ -304,20 +391,20 @@ class AimEngine {
         var refX = 0f; var refY = 0f
         for (pass in 0..1) {
             sx = 0f; sy = 0f
-            for (y in 0 until h) {
+            for (y in y0..y1) {
                 val row = y * w
-                for (x in 0 until w) {
-                    if (classify(px[row + x]) != 1) continue
+                for (x in x0..x1) {
+                    if (classify(px[row + x], fr, fg, fb) != 1) continue
                     val vx = x - cue.x; val vy = y - cue.y
                     val d = hypot(vx, vy)
-                    if (d < cue.r * 1.7f || d > cue.r * 45f) continue
+                    if (d < rad * 1.8f || d > rad * 40f) continue
                     val ux = vx / d; val uy = vy / d
-                    if (pass == 1 && ux * refX + uy * refY < 0.88f) continue
+                    if (pass == 1 && ux * refX + uy * refY < 0.90f) continue
                     sx += ux; sy += uy
                 }
             }
             val l = hypot(sx, sy)
-            if (l < 0.6f) return Result(emptyList(), balls)
+            if (l < 0.5f) return Result(emptyList(), balls)
             refX = sx / l; refY = sy / l
         }
 
@@ -329,64 +416,174 @@ class AimEngine {
         var hit: Ball? = null
         for (b in others) {
             val ox = cue.x - b.x; val oy = cue.y - b.y
-            val rad = cue.r + b.r
+            val rr = rad * 2f
             val bq = ox * ux + oy * uy
-            val cq = ox * ox + oy * oy - rad * rad
+            val cq = ox * ox + oy * oy - rr * rr
             val disc = bq * bq - cq
             if (disc < 0f) continue
             val t = -bq - sqrt(disc)
             if (t > 0f && t < bestT) { bestT = t; hit = b }
         }
 
-        if (hit != null && bestT < 2f * hypot(w.toFloat(), h.toFloat())) {
+        if (hit != null && bestT < 3f * hypot(w.toFloat(), h.toFloat())) {
             val gx = cue.x + ux * bestT
             val gy = cue.y + uy * bestT
             segs.add(Seg(cue.x, cue.y, gx, gy, 0xFFFFFFFF.toInt(), true))
-            shown.add(Ball(gx, gy, cue.r, 0xFFFFFFFF.toInt(), 1))
+            shown.add(Ball(gx, gy, rad, 0xFFFFFFFF.toInt(), 1))
             var tx = hit.x - gx; var ty = hit.y - gy
             val tl = hypot(tx, ty)
             if (tl > 0.001f) {
                 tx /= tl; ty /= tl
-                val len = cue.r * 16f
+                val len = rad * 16f
                 segs.add(Seg(hit.x, hit.y, hit.x + tx * len, hit.y + ty * len, hit.color, true))
             }
         } else {
-            var x0 = cue.x; var y0 = cue.y
+            var px0 = cue.x; var py0 = cue.y
             var vx = ux; var vy = uy
-            val left = cue.r; val right = w - cue.r
-            val top = cue.r; val bottom = h - cue.r
+            val lf = left + rad; val rt = right - rad
+            val tp = top + rad; val bt = bottom - rad
             for (i in 0 until 3) {
-                var bt = Float.MAX_VALUE; var axis = 0
-                if (vx > 0.001f) { val t = (right - x0) / vx; if (t > 0 && t < bt) { bt = t; axis = 1 } }
-                if (vx < -0.001f) { val t = (left - x0) / vx; if (t > 0 && t < bt) { bt = t; axis = 1 } }
-                if (vy > 0.001f) { val t = (bottom - y0) / vy; if (t > 0 && t < bt) { bt = t; axis = 2 } }
-                if (vy < -0.001f) { val t = (top - y0) / vy; if (t > 0 && t < bt) { bt = t; axis = 2 } }
-                if (bt == Float.MAX_VALUE) break
-                val ex = x0 + vx * bt; val ey = y0 + vy * bt
-                segs.add(Seg(x0, y0, ex, ey, 0xFFFFFFFF.toInt(), i == 0))
-                x0 = ex; y0 = ey
+                var btt = Float.MAX_VALUE; var axis = 0
+                if (vx > 0.001f) { val t = (rt - px0) / vx; if (t > 0 && t < btt) { btt = t; axis = 1 } }
+                if (vx < -0.001f) { val t = (lf - px0) / vx; if (t > 0 && t < btt) { btt = t; axis = 1 } }
+                if (vy > 0.001f) { val t = (bt - py0) / vy; if (t > 0 && t < btt) { btt = t; axis = 2 } }
+                if (vy < -0.001f) { val t = (tp - py0) / vy; if (t > 0 && t < btt) { btt = t; axis = 2 } }
+                if (btt == Float.MAX_VALUE) break
+                val ex = px0 + vx * btt; val ey = py0 + vy * btt
+                segs.add(Seg(px0, py0, ex, ey, 0xFFFFFFFF.toInt(), i == 0))
+                px0 = ex; py0 = ey
                 if (axis == 1) vx = -vx else vy = -vy
             }
         }
         return Result(segs, shown)
     }
 
-    private fun classify(p: Int): Int? {
+    private fun findTable(px: IntArray, w: Int, h: Int): IntArray? {
+        val sx0 = (w * 0.30f).toInt(); val sx1 = (w * 0.70f).toInt()
+        val sy0 = (h * 0.35f).toInt(); val sy1 = (h * 0.65f).toInt()
+        if (sx1 - sx0 < 10 || sy1 - sy0 < 10) return null
+
+        val hist = HashMap<Int, Int>()
+        for (y in sy0 until sy1 step 2) for (x in sx0 until sx1 step 2) {
+            val p = px[y * w + x]
+            val key = ((((p shr 16) and 0xFF) shr 4) shl 8) or
+                ((((p shr 8) and 0xFF) shr 4) shl 4) or
+                ((p and 0xFF) shr 4)
+            hist[key] = (hist[key] ?: 0) + 1
+        }
+        val bestKey = hist.maxByOrNull { it.value }?.key ?: return null
+        val qr = (bestKey shr 8) and 0xF
+        val qg = (bestKey shr 4) and 0xF
+        val qb = bestKey and 0xF
+
+        var ar = 0L; var ag = 0L; var ab = 0L; var n = 0
+        for (y in sy0 until sy1 step 2) for (x in sx0 until sx1 step 2) {
+            val p = px[y * w + x]
+            val r = (p shr 16) and 0xFF
+            val g = (p shr 8) and 0xFF
+            val b = p and 0xFF
+            if ((r shr 4) == qr && (g shr 4) == qg && (b shr 4) == qb) {
+                ar += r; ag += g; ab += b; n++
+            }
+        }
+        if (n < 40) return null
+        val fr = (ar / n).toInt()
+        val fg = (ag / n).toInt()
+        val fb = (ab / n).toInt()
+
+        val cs = 6
+        val gw = maxOf(1, w / cs)
+        val gh = maxOf(1, h / cs)
+        val felt = BooleanArray(gw * gh)
+        for (gy in 0 until gh) {
+            for (gx in 0 until gw) {
+                var c = 0; var t = 0
+                val py = gy * cs; val px2 = gx * cs
+                for (y in py until minOf(py + cs, h)) {
+                    val row = y * w
+                    for (x in px2 until minOf(px2 + cs, w)) {
+                        t++
+                        val p = px[row + x]
+                        val r = (p shr 16) and 0xFF
+                        val g = (p shr 8) and 0xFF
+                        val b = p and 0xFF
+                        if (abs(r - fr) + abs(g - fg) + abs(b - fb) < 60) c++
+                    }
+                }
+                if (t > 0 && c * 2 > t) felt[gy * gw + gx] = true
+            }
+        }
+
+        val seen = BooleanArray(gw * gh)
+        var bestArea = 0
+        var bl = 0; var bt = 0; var br = 0; var bb = 0
+        for (start in 0 until gw * gh) {
+            if (seen[start] || !felt[start]) continue
+            val q = ArrayDeque<Int>()
+            q.addLast(start); seen[start] = true
+            var area = 0
+            var l = Int.MAX_VALUE; var t = Int.MAX_VALUE
+            var r = -1; var bo = -1
+            while (q.isNotEmpty()) {
+                val j = q.removeFirst()
+                area++
+                val jx = j % gw; val jy = j / gw
+                if (jx < l) l = jx
+                if (jx > r) r = jx
+                if (jy < t) t = jy
+                if (jy > bo) bo = jy
+                for (oy in -1..1) for (ox in -1..1) {
+                    val nx = jx + ox; val ny = jy + oy
+                    if (nx < 0 || ny < 0 || nx >= gw || ny >= gh) continue
+                    val kk = ny * gw + nx
+                    if (!seen[kk] && felt[kk]) { seen[kk] = true; q.addLast(kk) }
+                }
+            }
+            if (area > bestArea) {
+                bestArea = area; bl = l; bt = t; br = r; bb = bo
+            }
+        }
+
+        val bw = br - bl + 1
+        val bh = bb - bt + 1
+        if (bestArea < gw * gh * 0.12 || bw < 10 || bh < 8) return null
+        val ratio = bw.toFloat() / bh.toFloat()
+        if (ratio < 1.1f || ratio > 4.2f) return null
+
+        return intArrayOf(
+            (bl * cs + cs).coerceAtMost(w - 1),
+            (bt * cs + cs).coerceAtMost(h - 1),
+            (br * cs).coerceAtLeast(0),
+            (bb * cs).coerceAtLeast(0),
+            fr, fg, fb
+        )
+    }
+
+    private fun classify(p: Int, fr: Int, fg: Int, fb: Int): Int? {
         val r = (p shr 16) and 0xFF
         val g = (p shr 8) and 0xFF
         val b = p and 0xFF
-        val mx = maxOf(r, g, b); val mn = minOf(r, g, b)
-        if (mx < 70) return 2
-        if (mn > 195 && mx - mn < 30) return 1
-        if (mx - mn < 55) return null
-        if (r > 150 && g > 130 && b < 110 && r - b > 70) return 3
-        if (b > 110 && b - r > 45 && b - g > 30) return 4
-        if (r > 130 && g < 95 && b < 95) return 5
-        if (r > 100 && b > 100 && g < 95) return 6
-        if (r > 180 && g in 70..165 && b < 95) return 7
-        if (g > 110 && r < 70 && b < 70 && g - b > 55) return 8
-        if (g > 60 && r < 80 && b < 130 && g - b > 20) return 9
-        return null
+        if (abs(r - fr) + abs(g - fg) + abs(b - fb) < 60) return null
+        val mx = maxOf(r, g, b)
+        val mn = minOf(r, g, b)
+        val d = mx - mn
+        if (mx < 75) return 2
+        if (mx > 185 && d < 35) return 1
+        if (d < 45) return null
+        val hue = when (mx) {
+            r -> 60f * (((g - b).toFloat() / d) % 6f)
+            g -> 60f * (((b - r).toFloat() / d) + 2f)
+            else -> 60f * (((r - g).toFloat() / d) + 4f)
+        }.let { if (it < 0f) it + 360f else it }
+        return when {
+            hue >= 40f && hue < 72f -> 3
+            hue >= 20f && hue < 40f -> 7
+            hue >= 340f || hue < 20f -> 5
+            hue >= 260f && hue < 325f -> 6
+            hue >= 195f && hue < 260f -> 4
+            hue >= 72f && hue < 175f -> 8
+            else -> null
+        }
     }
 
     private fun colorOf(c: Int): Int = when (c) {
