@@ -426,7 +426,7 @@ class AimEngine {
         }
         if (bestBin < 0 || bestVal <= 0f) return Result(emptyList(), balls)
 
-        val center = (bestBin + 0.5f) / nb * (2 * PI) - PI
+        val center = ((bestBin + 0.5f) / nb * 2f - 1f) * PI.toFloat()
         var ux = cos(center)
         var uy = sin(center)
 
